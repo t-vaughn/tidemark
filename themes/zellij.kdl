@@ -1,0 +1,15 @@
+themes {
+    tidemark {
+        fg "#d9d9d6"
+        bg "#1e2b31"
+        black "#1e2b31"
+        red "#ed816b"
+        green "#accd73"
+        yellow "#dcb373"
+        blue "#87c4b0"
+        magenta "#c2a5d6"
+        cyan "#91b7cd"
+        white "#d9d9d6"
+        orange "#f5a667"
+    }
+}

@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""Compare terminal and Helix colors without changing the installed configuration."""
+import argparse, os, re, select, shutil, signal, subprocess, sys, tempfile, termios, tty
+from pathlib import Path
+
+BG, FG = '262a2e', 'd9d9d6'
+# Each row sets inline code, links, headings, commands, filenames and comments.
+# The last field assigns keywords, functions, types, strings, numbers,
+# operators, punctuation, variables, parameters and comments in Helix.
+ochre='ed8060 b9c55c e7b34d 73c9a1 d991af f39a50 c1b083 e4bf74 92c7a6 b6956a'
+# First four isolate the effect of the background. Tide also changes the ink.
+surfaces=dict(Soft=BG, Mist='1e2b31', Ocean='182c32', Deep='002b36',
+              Tide='182c32', Solarized='002b36', Tidemark='1e2b31')
+# Solarized uses the original color values with role assignments for these samples.
+names=list(surfaces)
+ansi='black red green yellow blue magenta cyan white'.split()
+roles='kw fn type str num op punct var param comment'.split()
+def colors(name):
+    normal='dcb373 87c4b0 c2a5d6 91b7cd e5b883 96a7b7'
+    bright='ecc98c 9ed9c4 d6b9e6 a6cde0 f4cf92'
+    syntax=ochre
+    c=dict(bg=BG,fg=FG,bar='30363d',sel='404d5b',black='171b1f',
+           red='ed816b',bred='ff9b82',green='accd73',bgreen='c7e58a')
+    c.update(zip(ansi[3:]+['muted'],normal.split(),strict=True))
+    c.update(zip(['b'+k for k in ansi[3:]],bright.split(),strict=True))
+    c.update(bg=surfaces[name],low='2c3136',mid='38414b',high='596571')
+    if name in ('Tide','Tidemark'):
+        c.update(fg='cdd1ce',bar='24383e',low='1e3238',mid='2a3e46',sel='30464f',high='526c76')
+        syntax='fa9575 b5c362 dfb360 78c6a7 e6a1bd f5a667 c9b790 ddbb80 8ec7ac d0b28b'
+        if name=='Tidemark':
+            c.update(fg=FG,low='243137',bar='2a373e',mid='303d46',sel='36454f',high='586b76')
+    elif name=='Solarized':
+        c.update(fg='839496',low='073642',bar='073642',mid='073642',sel='073642',high='586e75',
+                 black='073642',red='dc322f',green='859900',yellow='b58900',blue='268bd2',
+                 magenta='d33682',cyan='2aa198',white='eee8d5',muted='586e75',bred='cb4b16',
+                 bgreen='586e75',byellow='657b83',bblue='839496',bmagenta='6c71c4',bcyan='93a1a1',bwhite='fdf6e3')
+        syntax='859900 268bd2 b58900 2aa198 d33682 859900 93a1a1 839496 268bd2 586e75'
+    c.update(folder=c['blue'],add=c['green'],drop=c['red'],line=c['muted'],
+             bblack=('002b36' if name=='Solarized' else c['muted']),cmd=c['cyan'],arg=c['magenta'],path=c['white'],
+             heading=c['magenta'],raw=c['yellow'],link=c['blue'],url=c['muted'],
+             flag=c['yellow'],file=c['cyan'],inline=c['yellow'],emph=c['cyan'])
+    # Keep warning semantics independent of the accent used for inline code.
+    c['warn'],c['cursor']=(c['yellow'],c['byellow']) if name!='Solarized' else ('b58900','93a1a1')
+    for role,value in zip(roles,syntax.split(),strict=True):
+        c[role]=c.get(value,value)
+    return c
+
+def alacritty(name):
+    c=colors(name)
+    BG,FG=c["bg"],c["fg"]
+    groups={'primary':{'background':BG,'foreground':FG},
+            'normal':{k:c[k] for k in ansi},'bright':{k:c['b'+k] for k in ansi},
+            'cursor':{'text':BG,'cursor':c['cursor']},'selection':{'text':FG,'background':c['sel']}}
+    return {f'colors.{group}':values for group,values in groups.items()}
+
+def helix(name):
+    c=colors(name)
+    # Inherit editor behavior and rarely used scopes, override Gruvbox's underlying colors.
+    p=dict(bg0=c['bg'],bg0_s=c['low'],bg1=c['bar'],bg2=c['mid'],bg3=c['sel'],bg4=c['high'],
+           fg0=c['bwhite'],fg1=c['fg'],fg2=c['white'],fg3=c['var'],fg4=c['comment'],gray=c['comment'])
+    for k,v in zip(ansi[1:7],['red','green','yellow','blue','purple','aqua']):
+        p[v+'0']=c[k];p[v+'1']=c['b'+k]
+    p.update(orange0=c['warn'],orange1=c['punct'])
+    out=['inherits = "gruvbox"']
+    def rule(scopes,key,bg=None,mod=None):
+        fields=['fg = "#'+c[key]+'"']
+        if bg: fields.append('bg = "#'+c[bg]+'"')
+        if mod: fields.append('modifiers = ["'+mod+'"]')
+        for scope in scopes.split():
+            out.append('"'+scope+'" = { '+', '.join(fields)+' }')
+    rule('ui.text','fg')
+    rule('variable','var');rule('variable.parameter variable.other.member','param')
+    rule('variable.builtin','op');rule('attribute','num');rule('special','type')
+    rule('constant.character.escape string.special string.regexp','op')
+    rule('ui.virtual.inlay-hint','comment')
+    rule('ui.menu.selected ui.text.focus','link','bar','bold')
+    rule('ui.linenr','line');rule('ui.linenr.selected','link');rule('ui.text.directory','folder')
+    rule('ui.statusline','var','bar')
+    for mode,key in [('normal','link'),('insert','add'),('select','warn')]:
+        rule('ui.statusline.'+mode,'bg',key,'bold')
+    rule('keyword keyword.control.import label','kw')
+    rule('function function.builtin function.macro','fn')
+    rule('type constructor module namespace','type')
+    rule('string string.symbol constant.character','str')
+    rule('constant constant.numeric','num');rule('operator','op');rule('punctuation','punct')
+    rule('comment','comment',mod='italic')
+    rule('diff.plus','add');rule('diff.minus error','drop');rule('warning diff.delta','warn')
+    rule('markup.heading','heading',mod='bold');rule('markup.raw','raw')
+    rule('markup.bold','warn',mod='bold');rule('markup.italic','emph',mod='italic')
+    rule('markup.list','op');rule('markup.quote','param')
+    rule('markup.link.text','link');rule('markup.link.url','url',mod='underlined')
+    return '\n'.join(out+['','[palette]']+[f'{k} = "#{v}"' for k,v in p.items()])+'\n'
+
+sample='''use std::f64::consts::PI;
+
+/// Spectral gap for a lazy walk on a cycle.
+fn gap(n: usize) -> f64 {
+    assert!(n >= 3, "cycle too short");
+    let angle = PI / n as f64;
+    angle.sin().powi(2)
+}
+
+fn main() {
+    for n in [8, 16, 32, 64] {
+        println!("n={n}  gap={:.6}", gap(n));
+    }
+}
+
+#[test]
+fn four_cycle() {
+    let error = (gap(4) - 0.5).abs();
+    assert!(error < 1e-12);
+}
+'''
+notes='''# Mixing on a cycle
+
+The slowest mode loses a fraction of its amplitude at each step.
+For large cycles the gap is close to **π²/n²**. Doubling the
+circumference roughly quadruples the time to reach the same error.
+
+## Checks
+
+- [x] Compare the first two eigenvalues.
+- [ ] Check the limiting case for even cycles.
+
+See [the implementation](walk.rs) and inspect `gap(4)`.
+
+```rust
+let error = (gap(4) - 0.5).abs();
+assert!(error < 1e-12);
+```
+'''
+def editor(name,file):
+    # Keep config and editor state private to this launch.
+    home=Path(os.getenv('XDG_CONFIG_HOME') or Path.home()/'.config')/'helix'
+    with tempfile.TemporaryDirectory(prefix='accent-') as tmp:
+        d=Path(tmp);hx=d/'helix';(hx/'themes').mkdir(parents=True)
+        for n in names:(hx/'themes'/('preview_'+n.lower()+'.toml')).write_text(helix(n))
+        cfg=(home/'config.toml').read_text() if (home/'config.toml').exists() else ''
+        cfg=re.sub(r'(?m)^theme\s*=.*$','',cfg)
+        cfg='theme = "preview_'+name.lower()+'"\n'+cfg
+        if not re.search(r'(?m)^\s*\[editor\]\s*$',cfg):cfg+='\n[editor]\n'
+        cfg=re.sub(r'(?m)^\s*true-color\s*=.*$','',cfg)
+        cfg=cfg.replace('[editor]','[editor]\ntrue-color = true',1)
+        keys='\n'.join(f'F{i} = ":theme preview_{n.lower()}"' for i,n in enumerate(names,1))
+        if '[keys.normal]' in cfg:cfg=cfg.replace('[keys.normal]','[keys.normal]\n'+keys,1)
+        else:cfg+='\n[keys.normal]\n'+keys+'\n'
+        (hx/'config.toml').write_text(cfg)
+        if (home/'languages.toml').exists():(hx/'languages.toml').symlink_to(home/'languages.toml')
+        (d/'walk.rs').write_text(sample);(d/'notes.md').write_text(notes)
+        files=[str(Path(file).resolve())] if file else [str(d/'notes.md'),str(d/'walk.rs')]
+        env=dict(os.environ,XDG_CONFIG_HOME=tmp,XDG_CACHE_HOME=tmp,XDG_STATE_HOME=tmp)
+        return subprocess.call(['hx','--log',str(d/'helix.log'),*files],env=env,cwd=None if file else tmp)
+
+def shell(name):
+    args=['alacritty','-T','Preview · '+name]
+    for group,values in alacritty(name).items():
+        for key,v in values.items():args+=['-o',f'{group}.{key}="#{v}"']
+    return subprocess.call(args+['-e',os.getenv('SHELL') or '/bin/sh'])
+
+def rgb(value,bg=False):
+    return '\033['+('48' if bg else '38')+';2;'+';'.join(map(str,bytes.fromhex(value)))+'m'
+reset='\033[0m'
+def paint(text,c,width):
+    fg='fg';bg='bg';style='';parts=[];length=0
+    for part in re.split(r'(\{[a-z!:/]+\})',text):
+        if part.startswith('{') and part.endswith('}'):
+            spec=part[1:-1]
+            if spec=='/':fg,bg,style='fg','bg','';continue
+            fg,_,bg=spec.partition(':');bg=bg or 'bg'
+            style='\033[1m' if fg.startswith('!') else ('\033[3m' if fg in ('comment','muted') else '')
+            fg=fg.lstrip('!');continue
+        if not part:continue
+        chunk=part[:width-length];length+=len(chunk)
+        parts.extend([reset,rgb(c[bg],True),rgb(c[fg]),style,chunk])
+        if length>=width:break
+    return ''.join(parts)+reset+rgb(c['bg'],True)+' '*(width-length)
+def content(name,page,width):
+    c=colors(name)
+    lines=[]
+    def bar(title):
+        lines.append('{!var:bar} '+title.ljust(width))
+    def code():
+        bar('HELIX    walk.rs')
+        lines.extend(['{line}  2  {comment}// Slowest mode on the cycle',
+          '{line}  1  {kw}fn {fn}gap{punct}({param}n{punct}: {type}usize{punct}) {op}-> {type}f64 {punct}{',
+          '{link} 12      {kw}let {var}x {op}= {num}PI {op}/ {var}n {kw}as {type}f64{punct};',
+          '{line}  1      {var}x{punct}.{fn}sin{punct}().{fn}powi{punct}({num}2{punct})',
+          '{line}  2  {punct}}',
+          '{line}  3  {comment:sel}// Selected comment{/}',
+          '{line}  4  {fn}println!{punct}({str}"gap = {:.4}"{punct}, {fn}gap{punct}({num}8{punct}));',
+          '{!bg:link} NOR {var:bar} walk.rs   {comment:bar}  main   {var:bar} 12:9 '.ljust(width+40)])
+    def terminal():
+        bar('TERMINAL    ~/papers')
+        lines.extend(['{add}❯ {cmd}ls','{folder}proofs/    plots/    {path}notes.md   {file}walk.rs',
+                      '{add}❯ {cmd}git {arg}diff {flag}-- {path}notes.md','{drop}− The decay rate grows linearly.',
+                      '{add}+ The rate grows quadratically.','{add}❯ {cmd}cargo {arg}test {flag}--lib',
+                      '{warn}warning{fg} unused variable {inline}limit',
+                      '{add}ok {fg} 12 passed  {muted}0.08 s'])
+    def markdown():
+        bar('MARKDOWN    notes.md')
+        lines.extend(['{!heading}## Mixing on the cycle','',
+          'The {warn}slowest mode{fg} dominates after a',
+          'few steps. Compare {raw}`gap(4)`{fg} with {raw}`gap(8)`{fg}.','',
+          '{link}[Derivation]{url}(./proof.pdf)',
+          '{link}[Test cases]{url}(./tests/walk.rs)'])
+    def chat():
+        bar('CODEX    ~/research')
+        lines.extend(['{!link}› {fg}Why does the sign matter?','',
+          'A negative eigenvalue flips the sign',
+          'at each step. The amplitude can stay',
+          'large even as the sign alternates.','',
+          '{muted}• Read {folder}walk.rs{muted}, {link}notes.md',
+          '{add}✓ {fg}Checked the four-cycle case.'])
+    def swatches():
+        bar('ANSI    normal / bright')
+        for prefix in ('','b'):
+            lines.append(' '.join('{'+prefix+k+'}███' for k in ansi))
+        lines.append('{comment} 0   1   2   3   4   5   6   7')
+    def ansi_table():
+        lines.append('{comment} Slot 4 / 12   {folder}directories')
+        bar('ALACRITTY    normal           bright')
+        for k in ansi:
+            lines.append('{fg} '+k.ljust(8)+'{'+k+'}▉ #'+c[k]+'   {b'+k+'}▉ #'+c['b'+k])
+        lines.extend(['','{fg:sel}  Selected words in a paragraph  ','{comment}  Comment and secondary text'])
+    groups=[[markdown,terminal,chat,code],[code,chat,markdown,terminal],[ansi_table,swatches,terminal]][page]
+    for group in groups:group();lines.append('')
+    return lines
+def compare(start,file):
+    fd=sys.stdin.fileno()
+    if not os.isatty(fd) or not sys.stdout.isatty():
+        raise SystemExit('Run ./preview in an interactive terminal, or use --help.')
+    saved=termios.tcgetattr(fd)
+    pair=[1 if names[start]=="Tidemark" else 0,start if start else 2];active=int(start!=0);page=1;scroll=0;split=True
+    overview=False;overview_scroll=0
+    dirty=True;notice=''
+    def resize(*args):
+        nonlocal dirty
+        dirty=True
+    def enter():
+        tty.setcbreak(fd)
+        sys.stdout.write('\033[?1049h\033[?25l');sys.stdout.flush()
+    def leave():
+        termios.tcsetattr(fd,termios.TCSADRAIN,saved)
+        sys.stdout.write(reset+'\033[?25h\033[?1049l');sys.stdout.flush()
+    signal.signal(signal.SIGWINCH,resize)
+    try:
+        enter()
+        while True:
+            if dirty:
+                dirty=False
+                w,h=shutil.get_terminal_size()
+                dual=split and w>=82
+                shown=[0,1] if dual else [active]
+                width=(w-1)//2 if dual else w
+                body=max(1,h-4)
+                panels=[]
+                for j in shown:
+                    n=names[pair[j]];c=colors(n);lines=content(n,page,width)
+                    scroll=min(scroll,max(0,len(lines)-body))
+                    title=('{!bg:link} '+n+' {/}' if j==active else '{!var:bar} '+n+' {/}')
+                    header=title+'{fg}  #'+c['bg']+'   {comment}'+['Markdown & shell','Helix & Codex','ANSI'][page]
+                    rendered=[paint(header,c,width)]
+                    for line in (lines[scroll:]+['']*body)[:body]:
+                        rendered.append(paint(line,c,width))
+                    panels.append(rendered)
+                base=colors(names[pair[active]])
+                rows=[paint('  '.join('{!link}'+str(j+1)+' {var}'+n for j,n in enumerate(names))+('    {comment}In Helix: F1–F7 themes   :bn buffer   :qa back' if w>=128 else ''),base,w)]
+                for r in range(body+1):
+                    rows.append((rgb(BG,True)+rgb('48515b')+'│').join(p[r] for p in panels)+rgb(BG,True)+' '*(w-width*len(shown)-int(dual)))
+                if overview:
+                    cols=2 if w>=80 else 1
+                    cw=w//cols
+                    rows=[paint('{!link}All palettes    {comment}1–7 choose   a return   ↑ ↓ scroll',base,w)]
+                    cards=[]
+                    for idx,n in enumerate(names,1):
+                        c=colors(n)
+                        card=['{!bg:heading} '+str(idx)+' '+n.ljust(6)+' {/}  {!heading}## Mixing on the cycle',
+                              'See {link}[proof]{url}(./notes.md){fg} and {raw}`gap(4)`{fg}.',
+                              '{add}❯ {cmd}git {arg}diff {flag}-- {path}notes.md',
+                              '{folder}plots/   {file}walk.rs   {add}+added  {drop}−removed',
+                              '{kw}fn {fn}gap{punct}({param}n{punct}: {type}usize{punct}) {op}-> {type}f64 {punct}{ {num}0.5 {punct}}','']
+                        card[-1]='{heading}━━━━━ {link}━━━━━ {raw}━━━━━ {cmd}━━━━━ {path}━━━━━ {muted}━━━━━'
+                        cards.append([paint(' '+line,c,cw) for line in card])
+                    if len(cards)%cols:
+                        cards.append([paint('',base,cw)]*len(cards[0]))
+                    allrows=[''.join(parts)+rgb(BG,True)+' '*(w%cols)
+                             for i in range(0,len(cards),cols) for parts in zip(*cards[i:i+cols])]
+                    scroll=min(overview_scroll,max(0,len(allrows)-(h-3)))
+                    overview_scroll=scroll
+                    rows.extend((allrows[scroll:]+[paint('',base,w)]*h)[:h-3])
+                    scroll=0
+                rows.append(paint('{comment}'+(notice or ('a overview   Tab pane   s split   Space view   ↑ ↓ scroll' if w>=60 else 'a overview  Tab pane  Space view')),base,w))
+                rows.append(paint('{link}h {fg}Helix   {link}t {fg}Alacritty   {link}q {fg}quit    {comment}#'+base['fg']+' on #'+base['bg'],base,w))
+                sys.stdout.write(''.join(f'\033[{i+1};1H'+line for i,line in enumerate(rows[:h]))+reset);sys.stdout.flush()
+            if not select.select([fd],[],[],.2)[0]:continue
+            k=os.read(fd,1)
+            if k==b'\x1b':
+                while len(k)<3 and select.select([fd],[],[],.04)[0]:k+=os.read(fd,1)
+            dirty=True;notice=''
+            if k in (b'q',b'\x1b',b''):break
+            if k==b'a':
+                overview=not overview;overview_scroll=0
+            elif overview and k in (b'\x1b[A',b'\x1b[B'):
+                overview_scroll=max(0,overview_scroll+(3 if k==b'\x1b[B' else -3))
+            elif k in [str(i).encode() for i in range(1,len(names)+1)]:
+                pair[active]=int(k)-1;overview=False
+            elif k in (b'\x1b[C',b'l',b'\x1b[D',b'k'):
+                pair[active]=(pair[active]+(1 if k in (b'\x1b[C',b'l') else -1))%len(names)
+            elif k==b'\t':overview=False;active^=1
+            elif k==b's':split=not split
+            elif k==b' ':overview=False;page=(page+1)%3;scroll=0
+            elif k==b'\x1b[A':scroll=max(0,scroll-2)
+            elif k==b'\x1b[B':scroll+=2
+            elif k in (b'h',b't'):
+                n=names[pair[active]]
+                leave()
+                try:
+                    rc=editor(n,file) if k==b'h' else shell(n)
+                    if rc:notice='Preview exited with status '+str(rc)
+                except OSError as e:notice=str(e)
+                finally:enter()
+    finally:leave()
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__,epilog='In Helix use F1–F7 to switch in palette order. :bn switches samples, :qa returns.')
+    p.add_argument('file',nargs='?',help='optional file to open when entering Helix')
+    p.add_argument('-p','--palette',choices=names,default='Tidemark',type=str.title)
+    g=p.add_mutually_exclusive_group()
+    g.add_argument('--helix',action='store_true',help='open Helix directly')
+    g.add_argument('--terminal',action='store_true',help='open a themed Alacritty shell directly')
+    g.add_argument('--print',dest='output',choices=['helix','alacritty'],help='print the selected theme as TOML')
+    args=p.parse_args();n=args.palette
+    if args.file and not Path(args.file).is_file():p.error('File does not exist')
+    if args.output=='helix':print(helix(n),end='')
+    elif args.output=='alacritty':
+        for group,values in alacritty(n).items():
+            print('['+group+']')
+            for k,v in values.items():print(f'{k} = "#{v}"')
+            print()
+    elif args.helix:return editor(n,args.file)
+    elif args.terminal:return shell(n)
+    else:compare(names.index(n),args.file)
+
+if __name__=='__main__':
+    try:sys.exit(main())
+    except KeyboardInterrupt:sys.exit(130)

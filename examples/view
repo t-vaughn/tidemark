@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -eu
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+mkdir "$tmp/data" "$tmp/cache"
+cat > "$tmp/zathurarc" <<'RC'
+set recolor false
+set pages-per-row 1
+set adjust-open best-fit
+set default-bg "#252525"
+set statusbar-bg "#252525"
+set statusbar-fg "#ccc9be"
+set page-padding 0
+set render-loading false
+RC
+zathura -c "$tmp" -d "$tmp/data" --cache-dir="$tmp/cache" "$here/compare.pdf"
